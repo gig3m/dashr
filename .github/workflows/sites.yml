@@ -1,0 +1,78 @@
+name: Deploy to Sites
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: pdo_sqlite, sqlite3, curl, mbstring
+          coverage: none
+      - name: Check application
+        run: |
+          php tests/run.php
+
+      - name: Package production release
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: |
+          set -euo pipefail
+          tar --exclude=.git --exclude=.env --exclude=auth.json --exclude='bootstrap/cache/*' --exclude='database/*.sqlite*' --exclude='public/storage' -czf "$RUNNER_TEMP/release.tar.gz" public src views
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        with:
+          name: sites-release
+          path: ${{ runner.temp }}/release.tar.gz
+          retention-days: 1
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    concurrency:
+      group: sites-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sites-release
+      - name: Publish tested branch head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_KEY: ${{ secrets.SITES_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$GITHUB_SHA" ]]; then
+            echo "Branch has advanced. Skipping stale release."
+            exit 0
+          fi
+          umask 077
+          key="$RUNNER_TEMP/sites-key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          unset DEPLOY_KEY GH_TOKEN
+          ssh-keygen -y -P '' -f "$key" >/dev/null
+          echo '@cert-authority 165.22.181.13 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM4FEeilr4QY1NYRsmr+8RF6bw1DQAWD/u9h4ZZF3PeK' > "$RUNNER_TEMP/sites-hosts"
+          {
+            printf '%s %s %s\n' "$GITHUB_SHA" "$(sha256sum release.tar.gz | cut -d' ' -f1)" "$(stat -c %s release.tar.gz)"
+            cat release.tar.gz
+          } | ssh -T -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile="$RUNNER_TEMP/sites-hosts" -o HostKeyAlgorithms=ssh-ed25519-cert-v01@openssh.com -o ConnectTimeout=20 -i "$key" deploy-dashr@165.22.181.13
